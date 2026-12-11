@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import math
+import warnings
 from importlib import metadata as importlib_metadata
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -445,6 +446,17 @@ class _SantaBaseBackend(DecodeAttentionBackend):
                 details=" | ".join(import_errors),
             )
         self.supports_true_batch_decode = hasattr(self.module, "decode_systematic_batched")
+        self._use_prop_scalar_loop = (
+            self.name == "santa_prop"
+            and not self.supports_true_batch_decode
+            and hasattr(self.module, "decode_systematic_scalar")
+        )
+        if self._use_prop_scalar_loop:
+            warnings.warn(
+                f"{self.module_name} exposes only scalar decode. {self.name} will run once per sequence.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     @staticmethod
     def _unwrap_tensor_out(x: Any) -> torch.Tensor:
@@ -464,13 +476,15 @@ class _SantaBaseBackend(DecodeAttentionBackend):
         kwargs = {
             "seed": self.seed,
             "want_vrows": False,
-            "valid_len": int(valid_len),
         }
         if self.block_n is not None:
             kwargs["block_n"] = int(self.block_n)
 
+        if self._use_prop_scalar_loop:
+            return self._decode_rows(fn, q_bhd, k_nhd, v_nhd, valid_len, kwargs)
+
         try:
-            out = fn(q_bhd.contiguous(), k_nhd, v_nhd, self.S, **kwargs)
+            out = fn(q_bhd.contiguous(), k_nhd, v_nhd, self.S, valid_len=int(valid_len), **kwargs)
             self.actual_mode = "batch"
             return self._unwrap_tensor_out(out).contiguous()
         except Exception as exc:
@@ -488,7 +502,9 @@ class _SantaBaseBackend(DecodeAttentionBackend):
             if not should_fallback:
                 raise
 
-        kwargs.pop("valid_len", None)
+        return self._decode_rows(fn, q_bhd, k_nhd, v_nhd, valid_len, kwargs)
+
+    def _decode_rows(self, fn, q_bhd, k_nhd, v_nhd, valid_len, kwargs):
         self.actual_mode = "single_loop_fallback"
         outputs = []
         batch_size = int(q_bhd.shape[0])
