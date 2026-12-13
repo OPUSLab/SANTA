@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import math
+import warnings
 from importlib import metadata as importlib_metadata
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -445,6 +446,15 @@ class _SantaBaseBackend(DecodeAttentionBackend):
                 details=" | ".join(import_errors),
             )
         self.supports_true_batch_decode = hasattr(self.module, "decode_systematic_batched")
+        if not self.supports_true_batch_decode:
+            self._get_decode_fn()
+            warnings.warn(
+                f"{self.name}: module {self.module_name} does not expose decode_systematic_batched; "
+                "the scalar binding will be called once per sequence "
+                '(actual_mode="single_loop_fallback"). Rebuild the batched extension to enable true batching.',
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     @staticmethod
     def _unwrap_tensor_out(x: Any) -> torch.Tensor:
@@ -464,31 +474,15 @@ class _SantaBaseBackend(DecodeAttentionBackend):
         kwargs = {
             "seed": self.seed,
             "want_vrows": False,
-            "valid_len": int(valid_len),
         }
         if self.block_n is not None:
             kwargs["block_n"] = int(self.block_n)
 
-        try:
-            out = fn(q_bhd.contiguous(), k_nhd, v_nhd, self.S, **kwargs)
+        if self.supports_true_batch_decode:
+            out = fn(q_bhd.contiguous(), k_nhd, v_nhd, self.S, valid_len=int(valid_len), **kwargs)
             self.actual_mode = "batch"
             return self._unwrap_tensor_out(out).contiguous()
-        except Exception as exc:
-            msg = str(exc)
-            should_fallback = (
-                q_bhd.dim() == 3
-                and (
-                    "Expected q_h [H,D]" in msg
-                    or "Expected q_h [H, D]" in msg
-                    or "valid_len" in msg
-                    or "rank" in msg
-                    or "shape" in msg
-                )
-            )
-            if not should_fallback:
-                raise
 
-        kwargs.pop("valid_len", None)
         self.actual_mode = "single_loop_fallback"
         outputs = []
         batch_size = int(q_bhd.shape[0])

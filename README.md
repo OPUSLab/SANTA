@@ -122,8 +122,40 @@ Decode entry points:
 
 ```text
 santa_flash_batch_cuda: decode_systematic_batched, decode_systematic_scalar
-santa_prop_batch_cuda:  decode_systematic_scalar
+santa_prop_batch_cuda:  decode_systematic_batched, decode_systematic_scalar
 ```
+
+Both extensions accept queries shaped `[B, H, D]` and contiguous KV storage
+shaped `[B, L_storage, KVH, D]`. The `valid_len` argument selects the live prefix
+without copying or compacting the full cache. The scalar entry points remain
+available for single-sequence callers.
+
+### Check the Prop installation
+
+Updating the source checkout does not replace an already installed extension.
+After updating, rebuild Prop in the Python environment used for inference:
+
+```bash
+python -m pip install -v --no-build-isolation --no-cache-dir --force-reinstall \
+  ./santa_fused_proportional_tile_budgets
+```
+
+Restart any Python process that had imported the old extension. The following
+check needs CUDA-enabled PyTorch and the rebuilt Prop extension, but no model,
+FlashAttention, or dataset. It prints the imported module's location and checks
+the native batched path and live-prefix cache handling:
+
+```bash
+python -B tests/check_santa_prop_cuda.py
+```
+
+The Python dispatch regression tests can also run with CPU-only PyTorch:
+
+```bash
+python -B -m unittest discover -s tests -p 'test_santa_prop_dispatch.py' -v
+```
+
+These checks do not reproduce the paper's accuracy or timing results.
 
 ## Quick single-prompt example
 
@@ -257,7 +289,7 @@ Each line is one JSON object:
 - The runtime is intentionally narrow: single GPU, contiguous KV cache, fixed-length lockstep batch, greedy decoding, no vLLM, no paged KV, and no serving scheduler.
 - The Python runtime shares prefill/cache setup across backends and swaps only the decode attention backend.
 - `santa_flash` and `santa_prop` use the same benchmark harness and output format.
-- `santa_flash` exposes both batched and scalar decode entry points. `santa_prop` exposes a scalar decode entry point. When `santa_prop` is requested with batch size greater than one, the Python adapter calls the scalar entry point once per batch element and records `actual_mode="single_loop_fallback"` in the output metadata. The benchmark harness records the actual backend mode for each run, so outputs identify whether a backend used the true batched path or the scalar fallback.
+- Both `santa_flash` and `santa_prop` expose batched and scalar decode entry points. With the current extensions, the Python adapter calls the batched entry point once and records `actual_mode="batch"`. If an older scalar-only extension is imported, the adapter warns at construction, calls the scalar entry point once per sequence, and records `actual_mode="single_loop_fallback"`. Rebuild the extension if true batching was expected. Errors from an available batched entry point are propagated instead of silently switching to scalar calls. The benchmark harness records the actual backend mode for each run.
 - `flashinfer` and `sdpa` adapters are retained as optional references; the main comparison commands use `fa2`, `santa_flash`, and `santa_prop`.
 - The checked-in S²ANTA-Prop build script targets SM 8.6 / 8.9. The example commands target RTX 6000 Ada, SM 8.9. Other GPU architectures are not claimed for this release unless the setup scripts are modified and the kernels are revalidated.
 
